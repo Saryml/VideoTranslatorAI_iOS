@@ -57,42 +57,48 @@ final class DubEngine: ObservableObject {
         let m4aURL = try await extractAudioM4A(from: videoURL, start: 0, duration: nil)
         defer { try? FileManager.default.removeItem(at: m4aURL) }
 
-        if engine == .appleSpeech {
-            progress = pStart + span * 0.25
-            statusText = "Transcribing (Apple Speech)..."
-            let segs = try await transcribeAppleSpeech(audioURL: m4aURL, localeId: language.rawValue)
-            progress = pEnd
-            return KhmerNormalizer.dedupeRepeated(segs)
-        }
-
-        guard !apiKey.trimmingCharacters(in: .whitespaces).isEmpty else {
+        let useApple = engine == .appleSpeech
+        if !useApple && apiKey.trimmingCharacters(in: .whitespaces).isEmpty {
             throw NSError(domain: "DubEngine", code: 1, userInfo: [NSLocalizedDescriptionKey: "Gemini API Key is required for Gemini AI Transcribe."])
         }
 
-        let asset = AVURLAsset(url: videoURL)
-        let totalDur = (try? await asset.load(.duration)).map { CMTimeGetSeconds($0) } ?? 0
+        statusText = "Finding speech timing..."
+        let timeline = try SpeechTimeline(url: m4aURL)
+        let chunks = timeline.chunks()
         var all: [SubtitleSegment] = []
 
-        if totalDur > 75 {
-            let chunkSec: Double = 60
-            let nChunks = Int(ceil(totalDur / chunkSec))
-            for idx in 0..<nChunks {
-                try checkCancel()
-                let offset = Double(idx) * chunkSec
-                let pct = pStart + (Double(idx) / Double(max(1, nChunks))) * span
-                progress = pct
-                statusText = "Transcribing part \(idx + 1)/\(nChunks)..."
-                let cURL = try await extractAudioM4A(from: videoURL, start: offset, duration: chunkSec)
-                defer { try? FileManager.default.removeItem(at: cURL) }
-                let segs = try await transcribeGeminiClip(audioURL: cURL, apiKey: apiKey, offset: offset)
-                all.append(contentsOf: segs)
+        for (idx, chunk) in chunks.enumerated() {
+            try checkCancel()
+            progress = pStart + (Double(idx) / Double(chunks.count)) * span
+            statusText = "Transcribing part \(idx + 1)/\(chunks.count)..."
+
+            var clipURL = m4aURL
+            if chunks.count > 1 {
+                clipURL = try await extractAudioM4A(from: videoURL, start: chunk.start, duration: chunk.length)
             }
-        } else {
-            progress = pStart + span * 0.35
-            statusText = "Transcribing with Gemini..."
-            all = try await transcribeGeminiClip(audioURL: m4aURL, apiKey: apiKey, offset: 0)
+            defer { if clipURL != m4aURL { try? FileManager.default.removeItem(at: clipURL) } }
+
+            var segs: [SubtitleSegment] = []
+            if useApple {
+                do {
+                    segs = try await transcribeAppleSpeech(audioURL: clipURL, localeId: language.rawValue).map {
+                        SubtitleSegment(start: $0.start + chunk.start, end: $0.end + chunk.start, speaker: $0.speaker, text: $0.text)
+                    }
+                } catch let error as NSError where error.domain == "kAFAssistantErrorDomain" && error.code == 1110 {
+                    // "No speech detected": a silent or music-only part.
+                }
+            } else {
+                segs = try await transcribeGeminiClip(audioURL: clipURL, apiKey: apiKey, offset: chunk.start)
+            }
+            // Drop or trim timestamps that fall outside this part.
+            let limit = chunk.start + chunk.length
+            for seg in segs where seg.start < limit {
+                all.append(SubtitleSegment(start: seg.start, end: min(seg.end, limit), speaker: seg.speaker, text: seg.text))
+            }
         }
-        let finalSegs = KhmerNormalizer.dedupeRepeated(all)
+
+        let snapped = timeline.snap(all, tolerance: useApple ? 0.25 : 0.8)
+        let finalSegs = KhmerNormalizer.dedupeRepeated(snapped)
         guard !finalSegs.isEmpty else {
             throw NSError(domain: "DubEngine", code: 19, userInfo: [NSLocalizedDescriptionKey: "Transcription returned 0 lines. Check API key, language, or audio volume."])
         }
@@ -171,6 +177,11 @@ final class DubEngine: ObservableObject {
                 var s0 = 0.0
                 var e0 = 0.0
                 for sf in result.bestTranscription.segments {
+                    // A pause ends the line, so its end time doesn't stretch over silence.
+                    if !buf.isEmpty && sf.timestamp - e0 > 0.35 {
+                        segs.append(SubtitleSegment(start: s0, end: e0, speaker: nil, text: buf))
+                        buf = ""
+                    }
                     if buf.isEmpty { s0 = sf.timestamp }
                     buf += (buf.isEmpty ? "" : (localeId.hasPrefix("zh") ? "" : " ")) + sf.substring
                     e0 = sf.timestamp + max(0.2, sf.duration)
@@ -524,6 +535,12 @@ final class DubEngine: ObservableObject {
         return out
     }
 
+    private func audibleRange(_ url: URL) async -> (start: Double, duration: Double) {
+        if let range = AutoFit.speechRange(of: url) { return range }
+        let duration = try? await AVURLAsset(url: url).load(.duration)
+        return (0, CMTimeGetSeconds(duration ?? .zero))
+    }
+
     private func splitForTTS(_ text: String, maxLength: Int) -> [String] {
         guard text.count > maxLength else { return [text] }
         let separators = CharacterSet(charactersIn: "។៕!?.,;: \n")
@@ -581,9 +598,11 @@ final class DubEngine: ObservableObject {
 
         // Synthesize TTS clips & collect spoken windows for 40% ±1s ducking
         var speechWindows: [(Double, Double)] = []
-        var ttsClips: [(URL, Double, Double)] = []
+        var ttsClips: [(url: URL, from: Double, length: Double, at: Double, fitted: Double)] = []
+        var voiceEnd = 0.0
+        let videoSeconds = CMTimeGetSeconds(dur)
         var lastTTSErr: String = ""
-        defer { for (u, _, _) in ttsClips { try? FileManager.default.removeItem(at: u) } }
+        defer { for clip in ttsClips { try? FileManager.default.removeItem(at: clip.url) } }
 
         for (i, seg) in segments.enumerated() {
             try checkCancel()
@@ -607,12 +626,34 @@ final class DubEngine: ObservableObject {
                     }
                 }
             }
-            if let mp3 = gotMP3 {
-                let ca = AVURLAsset(url: mp3)
-                let cd = CMTimeGetSeconds((try? await ca.load(.duration)) ?? .zero)
-                if cd > 0.05 {
-                    ttsClips.append((mp3, seg.start, cd))
-                    speechWindows.append((seg.start, seg.start + cd))
+            if var mp3 = gotMP3 {
+                var range = await audibleRange(mp3)
+                var usedRate = rate
+                // Auto fit: still too long, so ask for a faster reading (up to two tries).
+                for _ in 0..<2 {
+                    guard range.duration > slotDur, usedRate < AutoFit.maxRate else { break }
+                    try checkCancel()
+                    let faster = AutoFit.fittedRate(currentRate: usedRate, measured: range.duration, slot: slotDur)
+                    guard faster > usedRate else { break }
+                    statusText = "Auto fit (\(i + 1)/\(segments.count)) +\(faster)%..."
+                    guard let retry = try? await synthEdgeTTS(text: seg.text, isFemale: seg.speaker == "F", ratePercent: faster) else { break }
+                    try? FileManager.default.removeItem(at: mp3)
+                    mp3 = retry
+                    usedRate = faster
+                    range = await audibleRange(mp3)
+                }
+
+                // Never overlap the previous line; squeeze whatever is still too long.
+                let at = max(seg.start, voiceEnd)
+                let room = max(0.3, seg.start + slotDur - at)
+                let stretch = min(AutoFit.maxStretch, max(1.0, range.duration / room))
+                let fitted = min(range.duration / stretch, videoSeconds - at)
+                if range.duration > 0.05 && fitted > 0.05 {
+                    ttsClips.append((mp3, range.start, min(range.duration, fitted * stretch), at, fitted))
+                    speechWindows.append((at, at + fitted))
+                    voiceEnd = at + fitted + 0.02
+                } else {
+                    try? FileManager.default.removeItem(at: mp3)
                 }
             }
         }
@@ -647,16 +688,27 @@ final class DubEngine: ObservableObject {
 
         // Insert Khmer TTS voice track
         if let voiceTrack = comp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
-            for (u, s, d) in ttsClips {
-                let ca = AVURLAsset(url: u)
+            for clip in ttsClips {
+                let ca = AVURLAsset(url: clip.url)
                 if let tr = try? await ca.loadTracks(withMediaType: .audio).first {
-                    try? voiceTrack.insertTimeRange(
-                        CMTimeRange(start: .zero, duration: CMTime(seconds: d, preferredTimescale: 600)),
-                        of: tr,
-                        at: CMTime(seconds: s, preferredTimescale: 600)
-                    )
+                    let at = CMTime(seconds: clip.at, preferredTimescale: 48000)
+                    let length = CMTime(seconds: clip.length, preferredTimescale: 48000)
+                    let source = CMTimeRange(start: CMTime(seconds: clip.from, preferredTimescale: 48000), duration: length)
+                    do {
+                        try voiceTrack.insertTimeRange(source, of: tr, at: at)
+                        voiceTrack.scaleTimeRange(
+                            CMTimeRange(start: at, duration: length),
+                            toDuration: CMTime(seconds: clip.fitted, preferredTimescale: 48000)
+                        )
+                    } catch {
+                        lastTTSErr = error.localizedDescription
+                    }
                 }
             }
+            // Keeps the voice pitch natural when a line is sped up.
+            let voiceMix = AVMutableAudioMixInputParameters(track: voiceTrack)
+            voiceMix.audioTimePitchAlgorithm = .spectral
+            mixParams.append(voiceMix)
         }
 
         let audioMix = AVMutableAudioMix()
