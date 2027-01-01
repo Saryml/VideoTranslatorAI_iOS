@@ -114,10 +114,29 @@ final class DubEngine: ObservableObject {
         }
         let req = SFSpeechURLRecognitionRequest(url: audioURL)
         req.shouldReportPartialResults = false
+        if #available(iOS 13.0, *) {
+            req.requiresOnDeviceRecognition = false
+        }
         return try await withCheckedThrowingContinuation { cont in
-            rec.recognitionTask(with: req) { result, error in
+            let lock = NSLock()
+            var didResume = false
+            var task: SFSpeechRecognitionTask?
+            func finish(_ res: Result<[SubtitleSegment], Error>) {
+                lock.lock()
+                let shouldResume = !didResume
+                didResume = true
+                lock.unlock()
+                guard shouldResume else { return }
+                task?.cancel()
+                task = nil
+                switch res {
+                case .success(let v): cont.resume(returning: v)
+                case .failure(let e): cont.resume(throwing: e)
+                }
+            }
+            task = rec.recognitionTask(with: req) { result, error in
                 if let error = error {
-                    cont.resume(throwing: error)
+                    finish(.failure(error))
                     return
                 }
                 guard let result = result, result.isFinal else { return }
@@ -137,7 +156,7 @@ final class DubEngine: ObservableObject {
                 if !buf.isEmpty {
                     segs.append(SubtitleSegment(start: s0, end: max(s0 + 0.4, e0), speaker: nil, text: buf))
                 }
-                cont.resume(returning: segs)
+                finish(.success(segs))
             }
         }
     }

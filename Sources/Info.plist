@@ -28,6 +28,8 @@
   <string>Save finished Khmer-dubbed MP4 videos to your Photos library.</string>
   <key>NSSpeechRecognitionUsageDescription</key>
   <string>Transcribe spoken dialogue on-device without requiring an API key.</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Required by Apple Speech framework for audio recognition.</string>
   <key>UILaunchScreen</key>
   <dict/>
   <key>UISupportedInterfaceOrientations</key>
