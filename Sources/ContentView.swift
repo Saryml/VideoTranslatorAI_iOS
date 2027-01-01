@@ -220,17 +220,15 @@ struct ContentView: View {
         Task {
             defer { engine.isBusy = false }
             do {
-                var count = 0
+                // Queue the parts for dubbing instead of saving untranslated copies to Photos.
+                var parts: [URL] = []
                 for v in queue {
-                    let parts = try await engine.splitVideo(url: v, minutes: mins)
-                    for p in parts where p != v {
-                        try await engine.saveToPhotos(videoURL: p)
-                        count += 1
-                    }
+                    parts.append(contentsOf: try await engine.splitVideo(url: v, minutes: mins))
                 }
+                videoQueue = parts
                 engine.progress = 1.0
-                engine.statusText = "Split done! Saved \(count) part(s)."
-                alertMsg = "Split complete! Saved \(count) MP4 part(s) to Photos."
+                engine.statusText = "Split done: \(parts.count) part(s) queued."
+                alertMsg = "Split into \(parts.count) part(s). Press START to translate and dub them."
             } catch {
                 alertMsg = "Split Error: \(error.localizedDescription)"
             }

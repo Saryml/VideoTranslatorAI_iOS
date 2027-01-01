@@ -663,6 +663,9 @@ final class DubEngine: ObservableObject {
             throw NSError(domain: "DubEngine", code: 22, userInfo: [NSLocalizedDescriptionKey: "Khmer TTS failed for all \(segments.count) line(s): \(lastTTSErr)"])
         }
 
+        statusText = "Mixing audio..."
+        try await Task.sleep(nanoseconds: 100_000_000)
+
         // Mix original audio at 40% with ±1s mute ducking around every Khmer line
         var mixParams: [AVMutableAudioMixInputParameters] = []
         let audTracks = try await asset.loadTracks(withMediaType: .audio)
@@ -674,13 +677,23 @@ final class DubEngine: ObservableObject {
             let pad: Double = 1.0
             let ramp: Double = 0.05
             mp.setVolume(baseVol, at: .zero)
-            let merged = mergeWindows(speechWindows.map { (max(0, $0.0 - pad), $0.1 + pad) })
+            // Volume ramps must never overlap (iOS closes the app), so join windows that nearly touch.
+            var merged: [(Double, Double)] = []
+            for (a, b) in mergeWindows(speechWindows.map { (max(0, $0.0 - pad), $0.1 + pad) }) {
+                if let last = merged.last, a - last.1 <= ramp * 4 {
+                    merged[merged.count - 1].1 = max(last.1, b)
+                } else {
+                    merged.append((a, b))
+                }
+            }
             for (ms, me) in merged {
                 let tFadeInStart = CMTime(seconds: max(0, ms - ramp), preferredTimescale: 600)
                 let tMuteStart = CMTime(seconds: ms, preferredTimescale: 600)
                 let tMuteEnd = CMTime(seconds: me, preferredTimescale: 600)
                 let tFadeOutEnd = CMTime(seconds: me + ramp, preferredTimescale: 600)
-                mp.setVolumeRamp(fromStartVolume: baseVol, toEndVolume: 0.0, timeRange: CMTimeRange(start: tFadeInStart, end: tMuteStart))
+                if tMuteStart > tFadeInStart {
+                    mp.setVolumeRamp(fromStartVolume: baseVol, toEndVolume: 0.0, timeRange: CMTimeRange(start: tFadeInStart, end: tMuteStart))
+                }
                 mp.setVolume(0.0, at: tMuteStart)
                 mp.setVolumeRamp(fromStartVolume: 0.0, toEndVolume: baseVol, timeRange: CMTimeRange(start: tMuteEnd, end: tFadeOutEnd))
             }
@@ -714,6 +727,9 @@ final class DubEngine: ObservableObject {
 
         let audioMix = AVMutableAudioMix()
         audioMix.inputParameters = mixParams
+
+        statusText = "Preparing subtitles..."
+        try await Task.sleep(nanoseconds: 100_000_000)
 
         // Overlay Khmer Subtitles + PNG Logo using CoreAnimation (native CoreText Khmer shaping!)
         let hasLogo = logoConfig.enabled && !logoConfig.path.isEmpty && FileManager.default.fileExists(atPath: logoConfig.path)
