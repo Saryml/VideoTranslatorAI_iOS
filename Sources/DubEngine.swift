@@ -1,4 +1,5 @@
 import AVFoundation
+import CryptoKit
 import Foundation
 import Photos
 import Speech
@@ -506,9 +507,25 @@ final class DubEngine: ObservableObject {
         let rateStr = ratePercent >= 0 ? "+\(ratePercent)%" : "\(ratePercent)%"
         let token = "6A5AA1D4EAFF4E9FB37E23D68491D6F4"
         let connId = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-        let url = URL(string: "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1?TrustedClientToken=\(token)&ConnectionId=\(connId)")!
+        let winEpoch: Double = 11_644_473_600.0
+        var ticks = Date().timeIntervalSince1970 + winEpoch
+        ticks -= ticks.truncatingRemainder(dividingBy: 300.0)
+        let ticks100ns = Int64(ticks) * 10_000_000
+        let hashInput = "\(ticks100ns)\(token)"
+        let secMsGec = SHA256.hash(data: Data(hashInput.utf8))
+            .map { String(format: "%02X", $0) }
+            .joined()
+        let gecVersion = "1-131.0.2903.112"
+        let muid = UUID().uuidString.replacingOccurrences(of: "-", with: "").uppercased()
+        let url = URL(string: "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1?TrustedClientToken=\(token)&ConnectionId=\(connId)&Sec-MS-GEC=\(secMsGec)&Sec-MS-GEC-Version=\(gecVersion)")!
         var req = URLRequest(url: url, timeoutInterval: 25)
-        req.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+        req.setValue("no-cache", forHTTPHeaderField: "Pragma")
+        req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        req.setValue("chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold", forHTTPHeaderField: "Origin")
+        req.setValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0", forHTTPHeaderField: "User-Agent")
+        req.setValue("gzip, deflate, br", forHTTPHeaderField: "Accept-Encoding")
+        req.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
+        req.setValue("MUID=\(muid);", forHTTPHeaderField: "Cookie")
 
         let ws = URLSession.shared.webSocketTask(with: req)
         ws.resume()
