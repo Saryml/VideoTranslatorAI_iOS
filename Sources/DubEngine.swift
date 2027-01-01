@@ -501,7 +501,7 @@ final class DubEngine: ObservableObject {
         throw NSError(domain: "DubEngine", code: 8, userInfo: [NSLocalizedDescriptionKey: lastErr])
     }
 
-    // MARK: - 3. Khmer TTS (Free Google TTS with Chunking)
+    // MARK: - 3. Khmer TTS (Microsoft Edge: Piseth / Sreymom)
     func synthEdgeTTS(text: String, isFemale: Bool, ratePercent: Int) async throws -> URL {
         let cleaned = text
             .replacingOccurrences(of: "&", with: " ")
@@ -512,53 +512,13 @@ final class DubEngine: ObservableObject {
             throw NSError(domain: "DubEngine", code: 9, userInfo: [NSLocalizedDescriptionKey: "Empty TTS text."])
         }
 
-        let chunks = splitForTTS(cleaned, maxLength: 170)
+        let voice = isFemale ? "km-KH-SreymomNeural" : "km-KH-PisethNeural"
         var audio = Data()
-        let ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
-
-        for chunk in chunks {
-            var comps = URLComponents(string: "https://translate.google.com/translate_tts")!
-            comps.queryItems = [
-                URLQueryItem(name: "ie", value: "UTF-8"),
-                URLQueryItem(name: "tl", value: "km"),
-                URLQueryItem(name: "client", value: "tw-ob"),
-                URLQueryItem(name: "q", value: chunk)
-            ]
-            guard let url = comps.url else { continue }
-
-            var req = URLRequest(url: url, timeoutInterval: 20)
-            req.setValue(ua, forHTTPHeaderField: "User-Agent")
-            req.setValue("https://translate.google.com/", forHTTPHeaderField: "Referer")
-
-            var lastChunkErr: Error?
-            var fetched = false
-            for attempt in 0..<2 {
-                do {
-                    let (data, resp) = try await URLSession.shared.data(for: req)
-                    if let http = resp as? HTTPURLResponse, http.statusCode != 200 {
-                        throw NSError(domain: "DubEngine", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "TTS HTTP \(http.statusCode)"])
-                    }
-                    guard data.count > 200 else {
-                        throw NSError(domain: "DubEngine", code: 9, userInfo: [NSLocalizedDescriptionKey: "Empty TTS audio."])
-                    }
-                    audio.append(data)
-                    fetched = true
-                    break
-                } catch {
-                    lastChunkErr = error
-                    if attempt == 0 {
-                        try? await Task.sleep(nanoseconds: 500_000_000)
-                    }
-                }
-            }
-            if !fetched {
-                throw lastChunkErr ?? NSError(domain: "DubEngine", code: 9, userInfo: [NSLocalizedDescriptionKey: "TTS request failed."])
-            }
+        for chunk in splitForTTS(cleaned, maxLength: 600) {
+            try checkCancel()
+            audio.append(try await EdgeTTS.synthesize(text: chunk, voice: voice, ratePercent: ratePercent))
         }
 
-        guard audio.count > 200 else {
-            throw NSError(domain: "DubEngine", code: 9, userInfo: [NSLocalizedDescriptionKey: "Empty TTS audio."])
-        }
         let out = FileManager.default.temporaryDirectory.appendingPathComponent("tts_\(UUID().uuidString).mp3")
         try audio.write(to: out)
         return out
@@ -637,9 +597,8 @@ final class DubEngine: ObservableObject {
             var gotMP3: URL? = nil
             for attempt in 0..<2 {
                 do {
-                    let tryFemale = (attempt == 0) ? (seg.speaker == "F") : (seg.speaker != "F")
                     let tryRate = (attempt == 0) ? rate : 0
-                    gotMP3 = try await synthEdgeTTS(text: seg.text, isFemale: tryFemale, ratePercent: tryRate)
+                    gotMP3 = try await synthEdgeTTS(text: seg.text, isFemale: seg.speaker == "F", ratePercent: tryRate)
                     break
                 } catch {
                     lastTTSErr = error.localizedDescription
