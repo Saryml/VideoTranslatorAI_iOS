@@ -11,6 +11,19 @@ final class DubEngine: ObservableObject {
     @Published var isBusy: Bool = false
 
     private var cancelled = false
+    private var lastGoodModel: String? = nil
+    private var modelCooldowns: [String: Date] = [:]
+    private var modelPermSkip: Set<String> = []
+    private let geminiModels: [String] = [
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+        "gemini-3-flash-preview",
+        "gemini-2.5-flash-lite",
+        "gemini-2.5-flash",
+        "gemini-flash-latest",
+    ]
 
     func cancel() {
         cancelled = true
@@ -103,8 +116,16 @@ final class DubEngine: ObservableObject {
     }
 
     private func transcribeAppleSpeech(audioURL: URL, localeId: String) async throws -> [SubtitleSegment] {
-        let auth = await withCheckedContinuation { cont in
-            SFSpeechRecognizer.requestAuthorization { st in cont.resume(returning: st) }
+        let auth: SFSpeechRecognizerAuthorizationStatus = await withCheckedContinuation { cont in
+            let lock = NSLock()
+            var resumed = false
+            SFSpeechRecognizer.requestAuthorization { st in
+                lock.lock()
+                let go = !resumed
+                resumed = true
+                lock.unlock()
+                if go { cont.resume(returning: st) }
+            }
         }
         guard auth == .authorized else {
             throw NSError(domain: "DubEngine", code: 4, userInfo: [NSLocalizedDescriptionKey: "Speech Recognition permission denied."])
@@ -299,30 +320,159 @@ final class DubEngine: ObservableObject {
         throw NSError(domain: "DubEngine", code: 7, userInfo: [NSLocalizedDescriptionKey: "Google Translate Free request failed."])
     }
 
+    private func discoverGeminiModels(apiKey: String) async -> [String] {
+        let cleanKey = apiKey.trimmingCharacters(in: CharacterSet(charactersIn: " \"\'\n\r"))
+        guard !cleanKey.isEmpty,
+              let encodedKey = cleanKey.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models?key=\(encodedKey)")
+        else { return [] }
+        var req = URLRequest(url: url, timeoutInterval: 12)
+        req.httpMethod = "GET"
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let models = json["models"] as? [[String: Any]]
+        else { return [] }
+
+        var found: [String] = []
+        for m in models {
+            let methods = m["supportedGenerationMethods"] as? [String] ?? []
+            guard methods.contains("generateContent") else { continue }
+            var name = (m["name"] as? String ?? "").trimmingCharacters(in: .whitespaces)
+            if name.hasPrefix("models/") { name = String(name.dropFirst(7)) }
+            let low = name.lowercased()
+            if low.contains("gemini") && !low.contains("embedding") && !low.contains("tts") && !low.contains("image") {
+                found.append(name)
+            }
+        }
+        return found.sorted { a, b in
+            let af = a.lowercased().contains("flash") ? 0 : 1
+            let bf = b.lowercased().contains("flash") ? 0 : 1
+            if af != bf { return af < bf }
+            return a < b
+        }
+    }
+
     private func callGeminiREST(apiKey: String, body: [String: Any]) async throws -> String {
-        let models = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"]
-        var lastErr = "Gemini request failed."
-        let encoded = try JSONSerialization.data(withJSONObject: body)
-        for model in models {
-            let urlStr = "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent?key=\(apiKey)"
-            guard let url = URL(string: urlStr) else { continue }
-            var req = URLRequest(url: url, timeoutInterval: 120)
-            req.httpMethod = "POST"
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = encoded
-            do {
-                let (data, resp) = try await URLSession.shared.data(for: req)
-                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-                if code == 200,
-                   let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-                   let cands = json["candidates"] as? [[String: Any]],
-                   let parts = (cands.first?["content"] as? [String: Any])?["parts"] as? [[String: Any]] {
-                    let text = parts.compactMap { $0["text"] as? String }.joined(separator: "\n")
-                    if !text.isEmpty { return text }
+        let cleanKey = apiKey.trimmingCharacters(in: CharacterSet(charactersIn: " \"\'\n\r"))
+        guard !cleanKey.isEmpty else {
+            throw NSError(domain: "DubEngine", code: 8, userInfo: [NSLocalizedDescriptionKey: "Gemini API Key is required."])
+        }
+        let encodedKey = cleanKey.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? cleanKey
+        let now = Date()
+
+        // Rank models: ready (not skipped/cooled down) -> lastGoodModel -> default order
+        var modelsToTry = geminiModels.sorted { a, b in
+            let aReady = !modelPermSkip.contains(a) && (modelCooldowns[a] ?? .distantPast) <= now
+            let bReady = !modelPermSkip.contains(b) && (modelCooldowns[b] ?? .distantPast) <= now
+            if aReady != bReady { return aReady && !bReady }
+            let aLast = (a == lastGoodModel)
+            let bLast = (b == lastGoodModel)
+            if aLast != bLast { return aLast && !bLast }
+            return (geminiModels.firstIndex(of: a) ?? 99) < (geminiModels.firstIndex(of: b) ?? 99)
+        }
+
+        var discoveredOnce = false
+        var lastErr = "All Gemini models failed (404/429/timeout)."
+        var idx = 0
+
+        while idx < modelsToTry.count {
+            let model = modelsToTry[idx]
+            idx += 1
+            if modelPermSkip.contains(model) { continue }
+
+            guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent?key=\(encodedKey)") else {
+                continue
+            }
+
+            var payload = body
+            var genCfg = (payload["generationConfig"] as? [String: Any]) ?? ["temperature": 0.15]
+            if !model.lowercased().contains("pro") {
+                genCfg["thinkingConfig"] = ["thinkingBudget": 0]
+            }
+            payload["generationConfig"] = genCfg
+
+            for attempt in 0..<2 {
+                try checkCancel()
+                guard let encoded = try? JSONSerialization.data(withJSONObject: payload) else {
+                    throw NSError(domain: "DubEngine", code: 8, userInfo: [NSLocalizedDescriptionKey: "Failed to encode Gemini request."])
                 }
-                lastErr = "Gemini HTTP \(code) (\(model))"
-            } catch {
-                lastErr = error.localizedDescription
+                var req = URLRequest(url: url, timeoutInterval: 120)
+                req.httpMethod = "POST"
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.httpBody = encoded
+
+                do {
+                    let (data, resp) = try await URLSession.shared.data(for: req)
+                    let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                    let rawTxt = String(data: data, encoding: .utf8) ?? ""
+
+                    if code == 200,
+                       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       let cands = json["candidates"] as? [[String: Any]] {
+                        lastGoodModel = model
+                        modelCooldowns.removeValue(forKey: model)
+                        var partsOut: [String] = []
+                        for cand in cands {
+                            let content = cand["content"] as? [String: Any]
+                            for p in (content?["parts"] as? [[String: Any]] ?? []) {
+                                if (p["thought"] as? Bool) != true, let t = p["text"] as? String {
+                                    partsOut.append(t.trimmingCharacters(in: .whitespacesAndNewlines))
+                                }
+                            }
+                            if !partsOut.isEmpty { break }
+                        }
+                        let joined = partsOut.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !joined.isEmpty { return joined }
+                    }
+
+                    lastErr = "Gemini HTTP \(code) (\(model)): \(String(rawTxt.prefix(220)))"
+
+                    // Retry WITHOUT thinkingConfig on HTTP 400
+                    if code == 400, var gc = payload["generationConfig"] as? [String: Any], gc["thinkingConfig"] != nil {
+                        gc.removeValue(forKey: "thinkingConfig")
+                        payload["generationConfig"] = gc
+                        continue
+                    }
+                    if code == 400 && idx < modelsToTry.count {
+                        break
+                    }
+
+                    // 404: permanently skip model + discover live models once
+                    if code == 404 {
+                        modelPermSkip.insert(model)
+                        if !discoveredOnce {
+                            discoveredOnce = true
+                            let live = await discoverGeminiModels(apiKey: cleanKey)
+                            for mLive in live where !modelsToTry.contains(mLive) && !modelPermSkip.contains(mLive) {
+                                modelsToTry.append(mLive)
+                            }
+                        }
+                        break
+                    }
+
+                    // 429 / 503: brief retry + cooldown + switch model
+                    if code == 429 || code == 503 {
+                        modelCooldowns[model] = Date().addingTimeInterval(code == 429 ? 20 : 10)
+                        if attempt == 0 {
+                            statusText = "Gemini \(code) (\(model)) — retrying..."
+                            try await Task.sleep(nanoseconds: 3_000_000_000)
+                            continue
+                        }
+                        break
+                    }
+                    break
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    lastErr = "Gemini network error (\(model)): \(error.localizedDescription)"
+                    if attempt == 0 {
+                        statusText = "Timeout (\(model)) — retrying..."
+                        try await Task.sleep(nanoseconds: 2_000_000_000)
+                        continue
+                    }
+                    break
+                }
             }
         }
         throw NSError(domain: "DubEngine", code: 8, userInfo: [NSLocalizedDescriptionKey: lastErr])
