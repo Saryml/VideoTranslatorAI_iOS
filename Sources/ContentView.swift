@@ -265,6 +265,7 @@ struct ContentView: View {
                     )
                     let km = try await engine.translate(
                         segments: segs, engine: translateEngine, apiKey: apiKey,
+                        sourceLang: speechLang.rawValue,
                         pStart: base + span * 0.30, pEnd: base + span * 0.55
                     )
                     let mp4 = try await engine.render(

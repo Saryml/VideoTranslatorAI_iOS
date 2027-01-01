@@ -100,7 +100,9 @@ struct SpeechTimeline {
             if start < previousEnd { start = max(seg.start, previousEnd) }
             var end = nearest(seg.end, ends)
             if end < start + 0.2 { end = max(seg.end, start + 0.2) }
-            end = min(end, duration)
+            // Prevent one subtitle from freezing across long music/crying gaps.
+            let maxLineDur = max(6.0, (seg.end - seg.start) + 1.5)
+            end = min(end, start + maxLineDur, duration)
             previousEnd = end
             return SubtitleSegment(start: start, end: end, speaker: seg.speaker, text: seg.text)
         }

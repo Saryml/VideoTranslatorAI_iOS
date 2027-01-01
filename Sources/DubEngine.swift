@@ -186,7 +186,9 @@ final class DubEngine: ObservableObject {
                     if buf.isEmpty { s0 = sf.timestamp }
                     buf += (buf.isEmpty ? "" : (localeId.hasPrefix("zh") ? "" : " ")) + sf.substring
                     e0 = sf.timestamp + max(0.2, sf.duration)
-                    if (e0 - s0) >= 2.8 || buf.count >= 22 {
+                    let lastChar = buf.last
+                    let hitPunct = lastChar == "。" || lastChar == "！" || lastChar == "？" || lastChar == "." || lastChar == "!" || lastChar == "?"
+                    if hitPunct || (e0 - s0) >= 3.8 || buf.count >= 30 {
                         segs.append(SubtitleSegment(start: s0, end: e0, speaker: nil, text: buf))
                         buf = ""
                     }
@@ -209,7 +211,9 @@ final class DubEngine: ObservableObject {
         [0.00 - 2.50] [M] Spoken text
         [2.50 - 5.10] [F] Next spoken text
         Rules:
-        - Listen carefully to pitch: [F] for EVERY female voice (women, girls, older women, nurses, female callers, female system voices), [M] for male voices.
+        - Listen STRICTLY to vocal pitch (do NOT guess from story context): [F] for EVERY female voice (women, girls, older women, mothers, maids, female doctors/nurses, female callers, female narrators/system voices), [M] for male voices.
+        - Never merge two different speakers onto one line; split speaker changes into separate lines.
+        - Do not skip short cries, calls, or replies near the start/end of the clip.
         - Timestamps must be exact seconds from 0.00s of THIS audio clip with 2 decimals.
         - No markdown, no numbering, no extra commentary.
         """
@@ -234,6 +238,7 @@ final class DubEngine: ObservableObject {
         segments: [SubtitleSegment],
         engine: TranslateEngineOption,
         apiKey: String,
+        sourceLang: String = "zh-CN",
         pStart: Double,
         pEnd: Double
     ) async throws -> [SubtitleSegment] {
@@ -250,7 +255,7 @@ final class DubEngine: ObservableObject {
                 progress = pStart + (Double(i) / Double(max(1, segments.count))) * span
                 statusText = "Translating (Free) \(i + 1)-\(end)/\(segments.count)..."
                 let joined = slice.map { $0.text }.joined(separator: "\n")
-                let tr = try await googleTranslateFree(joined)
+                let tr = try await googleTranslateFree(joined, sourceLang: sourceLang)
                 let parts = tr.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }
                 if parts.count == slice.count {
                     for (seg, km) in zip(slice, parts) {
@@ -259,7 +264,7 @@ final class DubEngine: ObservableObject {
                 } else {
                     for seg in slice {
                         try checkCancel()
-                        let km = try await googleTranslateFree(seg.text)
+                        let km = try await googleTranslateFree(seg.text, sourceLang: sourceLang)
                         out.append(SubtitleSegment(start: seg.start, end: seg.end, speaker: seg.speaker, text: KhmerNormalizer.normalize(km)))
                     }
                 }
@@ -307,10 +312,58 @@ final class DubEngine: ObservableObject {
             ]
             let resp = try await callGeminiREST(apiKey: apiKey, body: body)
             let parsed = KhmerNormalizer.parseTimedLines(resp)
-            if !parsed.isEmpty {
-                out.append(contentsOf: parsed)
+            if parsed.count == slice.count {
+                for (orig, trSeg) in zip(slice, parsed) {
+                    let spk = trSeg.speaker ?? orig.speaker
+                    out.append(SubtitleSegment(start: orig.start, end: orig.end, speaker: spk, text: trSeg.text))
+                }
+            } else if !parsed.isEmpty {
+                // Pure Gemini only (no Google Translate Free backfill): keep matched lines and re-ask Gemini once for any missing lines.
+                var matchedIdx = Set<Int>()
+                var batchOut: [SubtitleSegment] = []
+                for trSeg in parsed {
+                    if let best = slice.indices.min(by: { abs(slice[$0].start - trSeg.start) < abs(slice[$1].start - trSeg.start) }),
+                       abs(slice[best].start - trSeg.start) <= 1.5,
+                       !matchedIdx.contains(best) {
+                        matchedIdx.insert(best)
+                        let orig = slice[best]
+                        batchOut.append(SubtitleSegment(start: orig.start, end: orig.end, speaker: trSeg.speaker ?? orig.speaker, text: trSeg.text))
+                    } else {
+                        batchOut.append(trSeg)
+                    }
+                }
+                let missing = slice.indices.filter { !matchedIdx.contains($0) }.map { slice[$0] }
+                if !missing.isEmpty {
+                    let mLines = missing.map { seg in
+                        let tag = seg.speaker.map { "[\($0)] " } ?? ""
+                        return "[\(String(format: "%.2f", seg.start)) - \(String(format: "%.2f", seg.end))] \(tag)\(seg.text)"
+                    }.joined(separator: "\n")
+                    let mPrompt = """
+                    Translate ALL \(missing.count) lines below into natural spoken Khmer.
+                    Keep exact [start - end] timestamps and [M]/[F] tags.
+                    Output ONLY pure Khmer lines (no Chinese/English mixed in).
+                    Always write សីល (not សិល្ប៍).
+
+                    \(mLines)
+                    """
+                    let mBody: [String: Any] = [
+                        "contents": [["role": "user", "parts": [["text": mPrompt]]]],
+                        "generationConfig": ["temperature": 0.15]
+                    ]
+                    if let mResp = try? await callGeminiREST(apiKey: apiKey, body: mBody) {
+                        let mParsed = KhmerNormalizer.parseTimedLines(mResp)
+                        if mParsed.count == missing.count {
+                            for (orig, trSeg) in zip(missing, mParsed) {
+                                batchOut.append(SubtitleSegment(start: orig.start, end: orig.end, speaker: trSeg.speaker ?? orig.speaker, text: trSeg.text))
+                            }
+                        } else {
+                            batchOut.append(contentsOf: mParsed)
+                        }
+                    }
+                }
+                out.append(contentsOf: batchOut.sorted { $0.start < $1.start })
             } else {
-                // Fallback: map plain non-empty lines back onto original timestamps so nothing is lost
+                // Fallback: map plain non-empty Gemini lines back onto original timestamps so nothing is lost
                 let plain = resp.components(separatedBy: .newlines)
                     .map { KhmerNormalizer.normalize($0.replacingOccurrences(of: "**", with: "")) }
                     .filter { !$0.isEmpty && !$0.hasPrefix("```") }
@@ -330,26 +383,31 @@ final class DubEngine: ObservableObject {
         return finalOut
     }
 
-    private func googleTranslateFree(_ text: String) async throws -> String {
-        for client in ["gtx", "dict-chrome-ex"] {
-            var comps = URLComponents(string: "https://translate.googleapis.com/translate_a/single")!
-            comps.queryItems = [
-                URLQueryItem(name: "client", value: client),
-                URLQueryItem(name: "sl", value: "auto"),
-                URLQueryItem(name: "tl", value: "km"),
-                URLQueryItem(name: "dt", value: "t"),
-                URLQueryItem(name: "q", value: text),
-            ]
-            guard let url = comps.url else { continue }
-            var req = URLRequest(url: url, timeoutInterval: 35)
-            req.setValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36", forHTTPHeaderField: "User-Agent")
-        req.setValue("chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold", forHTTPHeaderField: "Origin")
-            if let (data, resp) = try? await URLSession.shared.data(for: req),
-               (resp as? HTTPURLResponse)?.statusCode == 200,
-               let arr = try? JSONSerialization.jsonObject(with: data) as? [Any],
-               let first = arr.first as? [Any] {
-                let joined = first.compactMap { ($0 as? [Any])?.first as? String }.joined()
-                if !joined.isEmpty { return joined }
+    private func googleTranslateFree(_ text: String, sourceLang: String = "zh-CN") async throws -> String {
+        let sl = sourceLang.isEmpty ? "zh-CN" : sourceLang
+        for attempt in 0..<2 {
+            for client in ["gtx", "dict-chrome-ex"] {
+                var comps = URLComponents(string: "https://translate.googleapis.com/translate_a/single")!
+                comps.queryItems = [
+                    URLQueryItem(name: "client", value: client),
+                    URLQueryItem(name: "sl", value: sl),
+                    URLQueryItem(name: "tl", value: "km"),
+                    URLQueryItem(name: "dt", value: "t"),
+                    URLQueryItem(name: "q", value: text),
+                ]
+                guard let url = comps.url else { continue }
+                var req = URLRequest(url: url, timeoutInterval: 35)
+                req.setValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36", forHTTPHeaderField: "User-Agent")
+                if let (data, resp) = try? await URLSession.shared.data(for: req),
+                   (resp as? HTTPURLResponse)?.statusCode == 200,
+                   let arr = try? JSONSerialization.jsonObject(with: data) as? [Any],
+                   let first = arr.first as? [Any] {
+                    let joined = first.compactMap { ($0 as? [Any])?.first as? String }.joined()
+                    if !joined.isEmpty { return joined }
+                }
+            }
+            if attempt == 0 {
+                try? await Task.sleep(nanoseconds: 700_000_000)
             }
         }
         throw NSError(domain: "DubEngine", code: 7, userInfo: [NSLocalizedDescriptionKey: "Google Translate Free request failed."])
@@ -599,7 +657,9 @@ final class DubEngine: ObservableObject {
 
         // Synthesize TTS clips & collect spoken windows for 40% ±1s ducking
         var speechWindows: [(Double, Double)] = []
+        var syncedSubs: [(start: Double, end: Double, text: String)] = []
         var ttsClips: [(url: URL, from: Double, length: Double, at: Double, fitted: Double)] = []
+        var skippedTTS = 0
         var voiceEnd = 0.0
         let videoSeconds = CMTimeGetSeconds(dur)
         var lastTTSErr: String = ""
@@ -615,17 +675,20 @@ final class DubEngine: ObservableObject {
             statusText = "Khmer TTS (\(i + 1)/\(segments.count)) \(rate >= 0 ? "+\(rate)%" : "\(rate)%")..."
 
             var gotMP3: URL? = nil
-            for attempt in 0..<2 {
+            for attempt in 0..<3 {
                 do {
                     let tryRate = (attempt == 0) ? rate : 0
                     gotMP3 = try await synthEdgeTTS(text: seg.text, isFemale: seg.speaker == "F", ratePercent: tryRate)
                     break
                 } catch {
                     lastTTSErr = error.localizedDescription
-                    if attempt == 0 {
-                        try? await Task.sleep(nanoseconds: 400_000_000)
+                    if attempt < 2 {
+                        try? await Task.sleep(nanoseconds: UInt64(attempt + 1) * 500_000_000)
                     }
                 }
+            }
+            if gotMP3 == nil {
+                skippedTTS += 1
             }
             if var mp3 = gotMP3 {
                 var range = await audibleRange(mp3)
@@ -652,6 +715,7 @@ final class DubEngine: ObservableObject {
                 if range.duration > 0.05 && fitted > 0.05 {
                     ttsClips.append((mp3, range.start, min(range.duration, fitted * stretch), at, fitted))
                     speechWindows.append((at, at + fitted))
+                    syncedSubs.append((start: at, end: min(videoSeconds, at + fitted + 0.08), text: seg.text))
                     voiceEnd = at + fitted + 0.02
                 } else {
                     try? FileManager.default.removeItem(at: mp3)
@@ -674,8 +738,8 @@ final class DubEngine: ObservableObject {
             try dstA.insertTimeRange(CMTimeRange(start: .zero, duration: dur), of: srcA, at: .zero)
             let mp = AVMutableAudioMixInputParameters(track: dstA)
             let baseVol: Float = 0.40
-            let pad: Double = 1.0
-            let ramp: Double = 0.05
+            let pad: Double = 0.20
+            let ramp: Double = 0.08
             mp.setVolume(baseVol, at: .zero)
             // Volume ramps must never overlap (iOS closes the app), so join windows that nearly touch.
             var merged: [(Double, Double)] = []
@@ -758,29 +822,40 @@ final class DubEngine: ObservableObject {
                 let centerY = (1.0 - CGFloat(subStyle.posY)) * renderSize.height
                 let maxW = renderSize.width * 0.90
 
-                for seg in segments {
+                let khFont = UIFont.systemFont(ofSize: scaledFS, weight: .semibold)
+                let activeSubs = syncedSubs.isEmpty ? segments.map { (start: $0.start, end: $0.end, text: $0.text) } : syncedSubs
+                for sub in activeSubs {
                     let tl = CATextLayer()
-                    tl.string = seg.text
+                    tl.string = sub.text
+                    tl.font = khFont
                     tl.fontSize = scaledFS
                     tl.foregroundColor = uiCol
-                    tl.backgroundColor = UIColor.black.withAlphaComponent(0.58).cgColor
-                    tl.cornerRadius = 6
+                    tl.backgroundColor = UIColor.black.withAlphaComponent(0.65).cgColor
+                    tl.cornerRadius = 8
                     tl.alignmentMode = .center
                     tl.isWrapped = true
-                    // renderSize is already in pixels; 2x would use four times the memory per line.
                     tl.contentsScale = 1.0
-                    let h = max(scaledFS * 1.9, scaledFS * 2.4)
-                    // Only as wide as the text needs, so long videos don't run out of memory.
-                    let textW = (seg.text as NSString).size(withAttributes: [.font: UIFont.systemFont(ofSize: scaledFS)]).width
-                    let w = min(maxW, ceil(textW * 1.15) + scaledFS)
-                    tl.frame = CGRect(x: centerX - w / 2, y: centerY - h / 2, width: w, height: h)
+                    let padX = scaledFS * 0.9
+                    let padY = scaledFS * 0.75
+                    let measureW = max(scaledFS * 2, maxW - padX)
+                    let rect = (sub.text as NSString).boundingRect(
+                        with: CGSize(width: measureW, height: .greatestFiniteMagnitude),
+                        options: [.usesLineFragmentOrigin, .usesFontLeading],
+                        attributes: [.font: khFont],
+                        context: nil
+                    )
+                    let w = min(maxW, ceil(rect.width) + padX)
+                    let h = max(scaledFS * 2.0, ceil(rect.height) + padY)
+                    let clampedX = max(w / 2 + 8, min(renderSize.width - w / 2 - 8, centerX))
+                    let clampedY = max(h / 2 + 8, min(renderSize.height - h / 2 - 8, centerY))
+                    tl.frame = CGRect(x: clampedX - w / 2, y: clampedY - h / 2, width: w, height: h)
                     tl.opacity = 0
 
                     let anim = CAKeyframeAnimation(keyPath: "opacity")
                     anim.values = [0, 1, 1, 0]
                     anim.keyTimes = [0, 0.01, 0.99, 1]
-                    anim.beginTime = AVCoreAnimationBeginTimeAtZero + seg.start
-                    anim.duration = max(0.25, seg.end - seg.start)
+                    anim.beginTime = AVCoreAnimationBeginTimeAtZero + sub.start
+                    anim.duration = max(0.25, min(8.0, sub.end - sub.start))
                     anim.isRemovedOnCompletion = false
                     tl.add(anim, forKey: "vis")
                     parent.addSublayer(tl)
