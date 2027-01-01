@@ -63,7 +63,8 @@ final class DubEngine: ObservableObject {
         }
 
         statusText = "Finding speech timing..."
-        let timeline = try SpeechTimeline(url: m4aURL)
+        let sourceDuration = try await AVURLAsset(url: m4aURL).load(.duration)
+        let timeline = SpeechTimeline(url: m4aURL, fallbackDuration: CMTimeGetSeconds(sourceDuration))
         let chunks = timeline.chunks()
         var all: [SubtitleSegment] = []
 

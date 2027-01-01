@@ -5,8 +5,13 @@ struct SpeechTimeline {
     let duration: Double
     let regions: [(start: Double, end: Double)]
 
-    init(url: URL) throws {
-        let file = try AVAudioFile(forReading: url)
+    /// Never throws: if the audio can't be analysed, timestamps are simply left as they are.
+    init(url: URL, fallbackDuration: Double) {
+        guard let file = try? AVAudioFile(forReading: url) else {
+            duration = fallbackDuration
+            regions = []
+            return
+        }
         let rate = file.processingFormat.sampleRate
         let frame = Int(rate * 0.02)
         duration = Double(file.length) / rate
@@ -19,7 +24,8 @@ struct SpeechTimeline {
             return
         }
         while file.framePosition < file.length {
-            try file.read(into: buffer)
+            // AAC length is approximate: reading at the very end can fail with no real error.
+            do { try file.read(into: buffer) } catch { break }
             guard buffer.frameLength > 0, let samples = buffer.floatChannelData?[0] else { break }
             for i in 0..<Int(buffer.frameLength) {
                 sum += samples[i] * samples[i]
