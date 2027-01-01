@@ -7,7 +7,7 @@ No Mac required! Push this folder to a GitHub repository and GitHub Actions will
 - **Interactive Preview**: drag & resize both **Khmer subtitles** (native CoreText shaping!) and **PNG Logo**
 - **Transcribe**: **Apple Speech (No API Key)** (`zh` default) OR **Google Gemini AI** (60s chunking + `[M]`/`[F]` speaker tags)
 - **Translate**: **Google Translate Free** (first) OR **Google Gemini Auto** (with your exact PC Khmer terminology rules, `សិល្ប៍ -> សីល`, and duplicate-loop guard)
-- **Khmer TTS**: **Azure Speech (`Piseth` & `Sreymom`, needs your own key and region)** with **Smart Rate (`+40%` max)**
+- **Khmer TTS**: **Edge-TTS (`Piseth` & `Sreymom`)** with **Smart Rate (`+40%` max)**
 - **Audio Ducking**: **40% original audio**, **muted ±1s** around every spoken Khmer line
 - **Split-first**: `1 / 3 / 5 / 10 / 15 / 20 min`
 - **Bilibili downloader**: cookie-free, no `SESSDATA`
