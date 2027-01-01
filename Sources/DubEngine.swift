@@ -751,9 +751,13 @@ final class DubEngine: ObservableObject {
                     tl.cornerRadius = 6
                     tl.alignmentMode = .center
                     tl.isWrapped = true
-                    tl.contentsScale = 2.0
+                    // renderSize is already in pixels; 2x would use four times the memory per line.
+                    tl.contentsScale = 1.0
                     let h = max(scaledFS * 1.9, scaledFS * 2.4)
-                    tl.frame = CGRect(x: centerX - maxW / 2, y: centerY - h / 2, width: maxW, height: h)
+                    // Only as wide as the text needs, so long videos don't run out of memory.
+                    let textW = (seg.text as NSString).size(withAttributes: [.font: UIFont.systemFont(ofSize: scaledFS)]).width
+                    let w = min(maxW, ceil(textW * 1.15) + scaledFS)
+                    tl.frame = CGRect(x: centerX - w / 2, y: centerY - h / 2, width: w, height: h)
                     tl.opacity = 0
 
                     let anim = CAKeyframeAnimation(keyPath: "opacity")
