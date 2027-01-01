@@ -6,8 +6,8 @@ options:
   xcodeVersion: "16.0"
 settings:
   base:
-    MARKETING_VERSION: "1.0.0"
-    CURRENT_PROJECT_VERSION: "1"
+    MARKETING_VERSION: "1.0.1"
+    CURRENT_PROJECT_VERSION: "2"
     SWIFT_VERSION: "5.9"
     TARGETED_DEVICE_FAMILY: "1,2"
     DEVELOPMENT_TEAM: ""
@@ -23,9 +23,23 @@ targets:
           - Info.plist
     info:
       path: Sources/Info.plist
+      properties:
+        CFBundleDisplayName: "Video Translator AI"
+        CFBundleShortVersionString: "1.0.1"
+        CFBundleVersion: "2"
+        LSRequiresIPhoneOS: true
+        NSPhotoLibraryUsageDescription: "Select videos and logo images from your Photos library to translate and dub."
+        NSPhotoLibraryAddUsageDescription: "Save finished Khmer-dubbed MP4 videos to your Photos library."
+        NSSpeechRecognitionUsageDescription: "Transcribe spoken dialogue on-device without requiring an API key."
+        NSMicrophoneUsageDescription: "Required by Apple Speech framework for audio recognition."
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        UIUserInterfaceStyle: Dark
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.sary.videotranslatorai
         PRODUCT_NAME: VideoTranslatorAI
-        INFOPLIST_KEY_CFBundleDisplayName: "Video Translator AI"
         GENERATE_INFOPLIST_FILE: NO
