@@ -91,8 +91,12 @@ final class DubEngine: ObservableObject {
             statusText = "Transcribing with Gemini..."
             all = try await transcribeGeminiClip(audioURL: m4aURL, apiKey: apiKey, offset: 0)
         }
+        let finalSegs = KhmerNormalizer.dedupeRepeated(all)
+        guard !finalSegs.isEmpty else {
+            throw NSError(domain: "DubEngine", code: 19, userInfo: [NSLocalizedDescriptionKey: "Transcription returned 0 lines. Check API key, language, or audio volume."])
+        }
         progress = pEnd
-        return KhmerNormalizer.dedupeRepeated(all)
+        return finalSegs
     }
 
     private func extractAudioM4A(from videoURL: URL, start: Double, duration: Double?) async throws -> URL {
@@ -289,11 +293,28 @@ final class DubEngine: ObservableObject {
                 "generationConfig": ["temperature": 0.2]
             ]
             let resp = try await callGeminiREST(apiKey: apiKey, body: body)
-            out.append(contentsOf: KhmerNormalizer.parseTimedLines(resp))
+            let parsed = KhmerNormalizer.parseTimedLines(resp)
+            if !parsed.isEmpty {
+                out.append(contentsOf: parsed)
+            } else {
+                // Fallback: map plain non-empty lines back onto original timestamps so nothing is lost
+                let plain = resp.components(separatedBy: .newlines)
+                    .map { KhmerNormalizer.normalize($0.replacingOccurrences(of: "**", with: "")) }
+                    .filter { !$0.isEmpty && !$0.hasPrefix("```") }
+                if plain.count == slice.count {
+                    for (seg, km) in zip(slice, plain) {
+                        out.append(SubtitleSegment(start: seg.start, end: seg.end, speaker: seg.speaker, text: km))
+                    }
+                }
+            }
             i = end
         }
+        let finalOut = KhmerNormalizer.dedupeRepeated(out)
+        if finalOut.isEmpty {
+            throw NSError(domain: "DubEngine", code: 20, userInfo: [NSLocalizedDescriptionKey: "Translation returned empty Khmer text. Check API key or switch to Google Translate (Free)."])
+        }
         progress = pEnd
-        return KhmerNormalizer.dedupeRepeated(out)
+        return finalOut
     }
 
     private func googleTranslateFree(_ text: String) async throws -> String {
@@ -308,7 +329,8 @@ final class DubEngine: ObservableObject {
             ]
             guard let url = comps.url else { continue }
             var req = URLRequest(url: url, timeoutInterval: 35)
-            req.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+            req.setValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36", forHTTPHeaderField: "User-Agent")
+        req.setValue("chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold", forHTTPHeaderField: "Origin")
             if let (data, resp) = try? await URLSession.shared.data(for: req),
                (resp as? HTTPURLResponse)?.statusCode == 200,
                let arr = try? JSONSerialization.jsonObject(with: data) as? [Any],
@@ -556,9 +578,14 @@ final class DubEngine: ObservableObject {
         )
         dstV.preferredTransform = prefT
 
+        guard !segments.isEmpty else {
+            throw NSError(domain: "DubEngine", code: 21, userInfo: [NSLocalizedDescriptionKey: "No dialogue segments found to dub (transcribe or translate returned empty)."])
+        }
+
         // Synthesize TTS clips & collect spoken windows for 40% ±1s ducking
         var speechWindows: [(Double, Double)] = []
         var ttsClips: [(URL, Double, Double)] = []
+        var lastTTSErr: String = ""
         defer { for (u, _, _) in ttsClips { try? FileManager.default.removeItem(at: u) } }
 
         for (i, seg) in segments.enumerated() {
@@ -569,7 +596,22 @@ final class DubEngine: ObservableObject {
             let slotDur = nextStart > seg.start + 0.25 ? (nextStart - seg.start - 0.05) : max(0.3, seg.end - seg.start)
             let rate = KhmerNormalizer.smartRatePercent(text: seg.text, slotDuration: slotDur)
             statusText = "Khmer TTS (\(i + 1)/\(segments.count)) \(rate >= 0 ? "+\(rate)%" : "\(rate)%")..."
-            if let mp3 = try? await synthEdgeTTS(text: seg.text, isFemale: seg.speaker == "F", ratePercent: rate) {
+
+            var gotMP3: URL? = nil
+            for attempt in 0..<2 {
+                do {
+                    let tryFemale = (attempt == 0) ? (seg.speaker == "F") : (seg.speaker != "F")
+                    let tryRate = (attempt == 0) ? rate : 0
+                    gotMP3 = try await synthEdgeTTS(text: seg.text, isFemale: tryFemale, ratePercent: tryRate)
+                    break
+                } catch {
+                    lastTTSErr = error.localizedDescription
+                    if attempt == 0 {
+                        try? await Task.sleep(nanoseconds: 400_000_000)
+                    }
+                }
+            }
+            if let mp3 = gotMP3 {
                 let ca = AVURLAsset(url: mp3)
                 let cd = CMTimeGetSeconds((try? await ca.load(.duration)) ?? .zero)
                 if cd > 0.05 {
@@ -577,6 +619,10 @@ final class DubEngine: ObservableObject {
                     speechWindows.append((seg.start, seg.start + cd))
                 }
             }
+        }
+
+        guard !ttsClips.isEmpty else {
+            throw NSError(domain: "DubEngine", code: 22, userInfo: [NSLocalizedDescriptionKey: "Khmer TTS failed for all \(segments.count) line(s): \(lastTTSErr)"])
         }
 
         // Mix original audio at 40% with ±1s mute ducking around every Khmer line
