@@ -1,4 +1,5 @@
 import AVFoundation
+import Combine
 import Foundation
 import Photos
 import Speech
@@ -10,6 +11,8 @@ final class DubEngine: ObservableObject {
     @Published var statusText: String = "Ready."
     @Published var isBusy: Bool = false
 
+    var azureKey = ""
+    var azureRegion = "southeastasia"
     private var cancelled = false
 
     func cancel() {
@@ -46,7 +49,22 @@ final class DubEngine: ObservableObject {
         if engine == .appleSpeech {
             progress = pStart + span * 0.25
             statusText = "Transcribing (Apple Speech)..."
-            let segs = try await transcribeAppleSpeech(audioURL: m4aURL, localeId: language.rawValue)
+            // Apple's server recognition only handles about 1 minute per request
+            let total = CMTimeGetSeconds(try await AVURLAsset(url: videoURL).load(.duration))
+            var segs: [SubtitleSegment] = []
+            var offset = 0.0
+            while offset < total - 0.2 {
+                try checkCancel()
+                let clip = try await extractAudioM4A(from: videoURL, start: offset, duration: 55)
+                defer { try? FileManager.default.removeItem(at: clip) }
+                do {
+                    let part = try await transcribeAppleSpeech(audioURL: clip, localeId: language.rawValue)
+                    segs += part.map { SubtitleSegment(start: $0.start + offset, end: $0.end + offset, speaker: $0.speaker, text: $0.text) }
+                } catch let e as NSError where e.domain == "kAFAssistantErrorDomain" && e.code == 1110 {
+                    // no speech in this chunk
+                }
+                offset += 55
+            }
             progress = pEnd
             return KhmerNormalizer.dedupeRepeated(segs)
         }
@@ -114,13 +132,17 @@ final class DubEngine: ObservableObject {
         }
         let req = SFSpeechURLRecognitionRequest(url: audioURL)
         req.shouldReportPartialResults = false
+        var finished = false
         return try await withCheckedThrowingContinuation { cont in
             rec.recognitionTask(with: req) { result, error in
+                if finished { return }
                 if let error = error {
+                    finished = true
                     cont.resume(throwing: error)
                     return
                 }
                 guard let result = result, result.isFinal else { return }
+                finished = true
                 var segs: [SubtitleSegment] = []
                 var buf = ""
                 var s0 = 0.0
@@ -163,8 +185,7 @@ final class DubEngine: ObservableObject {
                     ["inlineData": ["mimeType": "audio/mp4", "data": b64]],
                     ["text": prompt]
                 ]
-            ]],
-            "generationConfig": ["temperature": 0.15]
+            ]]
         ]
         let txt = try await callGeminiREST(apiKey: apiKey, body: body)
         return KhmerNormalizer.parseTimedLines(txt).map {
@@ -245,8 +266,7 @@ final class DubEngine: ObservableObject {
             \(lines)
             """
             let body: [String: Any] = [
-                "contents": [["role": "user", "parts": [["text": prompt]]]],
-                "generationConfig": ["temperature": 0.2]
+                "contents": [["role": "user", "parts": [["text": prompt]]]]
             ]
             let resp = try await callGeminiREST(apiKey: apiKey, body: body)
             out.append(contentsOf: KhmerNormalizer.parseTimedLines(resp))
@@ -281,7 +301,7 @@ final class DubEngine: ObservableObject {
     }
 
     private func callGeminiREST(apiKey: String, body: [String: Any]) async throws -> String {
-        let models = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"]
+        let models = ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
         var lastErr = "Gemini request failed."
         let encoded = try JSONSerialization.data(withJSONObject: body)
         for model in models {
@@ -309,54 +329,40 @@ final class DubEngine: ObservableObject {
         throw NSError(domain: "DubEngine", code: 8, userInfo: [NSLocalizedDescriptionKey: lastErr])
     }
 
-    // MARK: - 3. Edge-TTS (Piseth & Sreymom, Smart Rate +40%)
-    func synthEdgeTTS(text: String, isFemale: Bool, ratePercent: Int) async throws -> URL {
+    // MARK: - 3. Azure Speech TTS (Piseth & Sreymom, Smart Rate +40%)
+    func synthAzureTTS(text: String, isFemale: Bool, ratePercent: Int) async throws -> URL {
         let voice = isFemale ? "km-KH-SreymomNeural" : "km-KH-PisethNeural"
-        let rateStr = ratePercent >= 0 ? "+\(ratePercent)%" : "\(ratePercent)%"
-        let token = "6A5AA1D4EAFF4E9FB37E23D68491D6F4"
-        let connId = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-        let url = URL(string: "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1?TrustedClientToken=\(token)&ConnectionId=\(connId)")!
-        var req = URLRequest(url: url, timeoutInterval: 25)
-        req.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
-
-        let ws = URLSession.shared.webSocketTask(with: req)
-        ws.resume()
-        defer { ws.cancel(with: .normalClosure, reason: nil) }
-
-        let cfg = "Content-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n{"context":{"synthesis":{"audio":{"metadataoptions":{"sentenceBoundaryEnabled":"false","wordBoundaryEnabled":"false"},"outputFormat":"audio-24khz-48kbitrate-mono-mp3"}}}}"
-        try await ws.send(.string(cfg))
-
-        let safeText = text
-            .replacingOccurrences(of: "&", with: " ")
-            .replacingOccurrences(of: "<", with: " ")
-            .replacingOccurrences(of: ">", with: " ")
-        let reqId = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-        let ssml = "X-RequestId:\(reqId)\r\nContent-Type:application/ssml+xml\r\nPath:ssml\r\n\r\n<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='km-KH'><voice name='\(voice)'><prosody rate='\(rateStr)' pitch='+0Hz'>\(safeText)</prosody></voice></speak>"
-        try await ws.send(.string(ssml))
-
-        var audio = Data()
-        while true {
-            let msg = try await ws.receive()
-            switch msg {
-            case .data(let d):
-                if d.count > 2 {
-                    let hdrLen = Int(d[0]) * 256 + Int(d[1])
-                    if d.count > 2 + hdrLen {
-                        audio.append(d.subdata(in: (2 + hdrLen)..<d.count))
-                    }
-                }
-            case .string(let s):
-                if s.contains("Path:turn.end") {
-                    guard audio.count > 200 else {
-                        throw NSError(domain: "DubEngine", code: 9, userInfo: [NSLocalizedDescriptionKey: "Empty TTS audio."])
-                    }
-                    let out = FileManager.default.temporaryDirectory.appendingPathComponent("tts_\(UUID().uuidString).mp3")
-                    try audio.write(to: out)
-                    return out
-                }
-            @unknown default: break
-            }
+        let rate = ratePercent >= 0 ? "+\(ratePercent)%" : "\(ratePercent)%"
+        let region = azureRegion.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let url = URL(string: "https://\(region).tts.speech.microsoft.com/cognitiveservices/v1") else {
+            throw NSError(domain: "DubEngine", code: 9, userInfo: [NSLocalizedDescriptionKey: "Invalid Azure region."])
         }
+        let safe = text
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+        var req = URLRequest(url: url, timeoutInterval: 30)
+        req.httpMethod = "POST"
+        req.setValue(azureKey, forHTTPHeaderField: "Ocp-Apim-Subscription-Key")
+        req.setValue("application/ssml+xml", forHTTPHeaderField: "Content-Type")
+        req.setValue("audio-24khz-48kbitrate-mono-mp3", forHTTPHeaderField: "X-Microsoft-OutputFormat")
+        req.setValue("VideoTranslatorAI", forHTTPHeaderField: "User-Agent")
+        req.httpBody = Data("<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='km-KH'><voice name='\(voice)'><prosody rate='\(rate)'>\(safe)</prosody></voice></speak>".utf8)
+
+        var lastCode = 0
+        for attempt in 1...3 {
+            try checkCancel()
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            lastCode = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if lastCode == 200 && data.count > 200 {
+                let out = FileManager.default.temporaryDirectory.appendingPathComponent("tts_\(UUID().uuidString).mp3")
+                try data.write(to: out)
+                return out
+            }
+            if lastCode != 429 { break }
+            try await Task.sleep(nanoseconds: UInt64(attempt) * 5_000_000_000)
+        }
+        throw NSError(domain: "DubEngine", code: 9, userInfo: [NSLocalizedDescriptionKey: "Azure TTS failed (HTTP \(lastCode)). Check key and region."])
     }
 
     // MARK: - 4. Render MP4 (40% Ducking ±1s + Native Khmer CATextLayer + Logo PNG)
@@ -390,6 +396,8 @@ final class DubEngine: ObservableObject {
         // Synthesize TTS clips & collect spoken windows for 40% ±1s ducking
         var speechWindows: [(Double, Double)] = []
         var ttsClips: [(URL, Double, Double)] = []
+        var voiceEnd = 0.0
+        var lastTTSError: Error?
         defer { for (u, _, _) in ttsClips { try? FileManager.default.removeItem(at: u) } }
 
         for (i, seg) in segments.enumerated() {
@@ -400,15 +408,23 @@ final class DubEngine: ObservableObject {
             let slotDur = nextStart > seg.start + 0.25 ? (nextStart - seg.start - 0.05) : max(0.3, seg.end - seg.start)
             let rate = KhmerNormalizer.smartRatePercent(text: seg.text, slotDuration: slotDur)
             statusText = "Khmer TTS (\(i + 1)/\(segments.count)) \(rate >= 0 ? "+\(rate)%" : "\(rate)%")..."
-            if let mp3 = try? await synthEdgeTTS(text: seg.text, isFemale: seg.speaker == "F", ratePercent: rate) {
+            do {
+                let mp3 = try await synthAzureTTS(text: seg.text, isFemale: seg.speaker == "F", ratePercent: rate)
                 let ca = AVURLAsset(url: mp3)
                 let cd = CMTimeGetSeconds((try? await ca.load(.duration)) ?? .zero)
-                if cd > 0.05 {
-                    ttsClips.append((mp3, seg.start, cd))
-                    speechWindows.append((seg.start, seg.start + cd))
+                // Queue after the previous line and stay inside the video
+                let startAt = max(seg.start, voiceEnd)
+                let len = min(cd, CMTimeGetSeconds(dur) - startAt)
+                if len > 0.05 {
+                    ttsClips.append((mp3, startAt, len))
+                    speechWindows.append((startAt, startAt + len))
+                    voiceEnd = startAt + len + 0.01
                 }
+            } catch {
+                lastTTSError = error
             }
         }
+        if ttsClips.isEmpty && !segments.isEmpty, let e = lastTTSError { throw e }
 
         // Mix original audio at 40% with ±1s mute ducking around every Khmer line
         var mixParams: [AVMutableAudioMixInputParameters] = []
@@ -421,13 +437,16 @@ final class DubEngine: ObservableObject {
             let pad: Double = 1.0
             let ramp: Double = 0.05
             mp.setVolume(baseVol, at: .zero)
-            let merged = mergeWindows(speechWindows.map { (max(0, $0.0 - pad), $0.1 + pad) })
+            // Merge with a ramp-sized gap: overlapping volume ramps crash AVFoundation
+            let merged = mergeWindows(speechWindows.map { (max(0, $0.0 - pad), $0.1 + pad + ramp * 2) })
             for (ms, me) in merged {
                 let tFadeInStart = CMTime(seconds: max(0, ms - ramp), preferredTimescale: 600)
                 let tMuteStart = CMTime(seconds: ms, preferredTimescale: 600)
                 let tMuteEnd = CMTime(seconds: me, preferredTimescale: 600)
                 let tFadeOutEnd = CMTime(seconds: me + ramp, preferredTimescale: 600)
-                mp.setVolumeRamp(fromStartVolume: baseVol, toEndVolume: 0.0, timeRange: CMTimeRange(start: tFadeInStart, end: tMuteStart))
+                if ms > 0 {
+                    mp.setVolumeRamp(fromStartVolume: baseVol, toEndVolume: 0.0, timeRange: CMTimeRange(start: tFadeInStart, end: tMuteStart))
+                }
                 mp.setVolume(0.0, at: tMuteStart)
                 mp.setVolumeRamp(fromStartVolume: 0.0, toEndVolume: baseVol, timeRange: CMTimeRange(start: tMuteEnd, end: tFadeOutEnd))
             }
