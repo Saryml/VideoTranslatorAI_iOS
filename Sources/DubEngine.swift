@@ -501,70 +501,90 @@ final class DubEngine: ObservableObject {
         throw NSError(domain: "DubEngine", code: 8, userInfo: [NSLocalizedDescriptionKey: lastErr])
     }
 
-    // MARK: - 3. Edge-TTS (Piseth & Sreymom, Smart Rate +40%)
+    // MARK: - 3. Khmer TTS (Free Google TTS with Chunking)
     func synthEdgeTTS(text: String, isFemale: Bool, ratePercent: Int) async throws -> URL {
-        let voice = isFemale ? "km-KH-SreymomNeural" : "km-KH-PisethNeural"
-        let rateStr = ratePercent >= 0 ? "+\(ratePercent)%" : "\(ratePercent)%"
-        let token = "6A5AA1D4EAFF4E9FB37E23D68491D6F4"
-        let connId = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-        let winEpoch: Double = 11_644_473_600.0
-        var ticks = Date().timeIntervalSince1970 + winEpoch
-        ticks -= ticks.truncatingRemainder(dividingBy: 300.0)
-        let ticks100ns = Int64(ticks) * 10_000_000
-        let hashInput = "\(ticks100ns)\(token)"
-        let secMsGec = SHA256.hash(data: Data(hashInput.utf8))
-            .map { String(format: "%02X", $0) }
-            .joined()
-        let gecVersion = "1-131.0.2903.112"
-        let muid = UUID().uuidString.replacingOccurrences(of: "-", with: "").uppercased()
-        let url = URL(string: "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1?TrustedClientToken=\(token)&ConnectionId=\(connId)&Sec-MS-GEC=\(secMsGec)&Sec-MS-GEC-Version=\(gecVersion)")!
-        var req = URLRequest(url: url, timeoutInterval: 25)
-        req.setValue("no-cache", forHTTPHeaderField: "Pragma")
-        req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
-        req.setValue("chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold", forHTTPHeaderField: "Origin")
-        req.setValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0", forHTTPHeaderField: "User-Agent")
-        req.setValue("gzip, deflate, br", forHTTPHeaderField: "Accept-Encoding")
-        req.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
-        req.setValue("MUID=\(muid);", forHTTPHeaderField: "Cookie")
-
-        let ws = URLSession.shared.webSocketTask(with: req)
-        ws.resume()
-        defer { ws.cancel(with: .normalClosure, reason: nil) }
-
-        let cfg = "Content-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n{\"context\":{\"synthesis\":{\"audio\":{\"metadataoptions\":{\"sentenceBoundaryEnabled\":\"false\",\"wordBoundaryEnabled\":\"false\"},\"outputFormat\":\"audio-24khz-48kbitrate-mono-mp3\"}}}}"
-        try await ws.send(.string(cfg))
-
-        let safeText = text
+        let cleaned = text
             .replacingOccurrences(of: "&", with: " ")
             .replacingOccurrences(of: "<", with: " ")
             .replacingOccurrences(of: ">", with: " ")
-        let reqId = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-        let ssml = "X-RequestId:\(reqId)\r\nContent-Type:application/ssml+xml\r\nPath:ssml\r\n\r\n<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='km-KH'><voice name='\(voice)'><prosody rate='\(rateStr)' pitch='+0Hz'>\(safeText)</prosody></voice></speak>"
-        try await ws.send(.string(ssml))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else {
+            throw NSError(domain: "DubEngine", code: 9, userInfo: [NSLocalizedDescriptionKey: "Empty TTS text."])
+        }
 
+        let chunks = splitForTTS(cleaned, maxLength: 170)
         var audio = Data()
-        while true {
-            let msg = try await ws.receive()
-            switch msg {
-            case .data(let d):
-                if d.count > 2 {
-                    let hdrLen = Int(d[0]) * 256 + Int(d[1])
-                    if d.count > 2 + hdrLen {
-                        audio.append(d.subdata(in: (2 + hdrLen)..<d.count))
+        let ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+
+        for chunk in chunks {
+            var comps = URLComponents(string: "https://translate.google.com/translate_tts")!
+            comps.queryItems = [
+                URLQueryItem(name: "ie", value: "UTF-8"),
+                URLQueryItem(name: "tl", value: "km"),
+                URLQueryItem(name: "client", value: "tw-ob"),
+                URLQueryItem(name: "q", value: chunk)
+            ]
+            guard let url = comps.url else { continue }
+
+            var req = URLRequest(url: url, timeoutInterval: 20)
+            req.setValue(ua, forHTTPHeaderField: "User-Agent")
+            req.setValue("https://translate.google.com/", forHTTPHeaderField: "Referer")
+
+            var lastChunkErr: Error?
+            var fetched = false
+            for attempt in 0..<2 {
+                do {
+                    let (data, resp) = try await URLSession.shared.data(for: req)
+                    if let http = resp as? HTTPURLResponse, http.statusCode != 200 {
+                        throw NSError(domain: "DubEngine", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "TTS HTTP \(http.statusCode)"])
                     }
-                }
-            case .string(let s):
-                if s.contains("Path:turn.end") {
-                    guard audio.count > 200 else {
+                    guard data.count > 200 else {
                         throw NSError(domain: "DubEngine", code: 9, userInfo: [NSLocalizedDescriptionKey: "Empty TTS audio."])
                     }
-                    let out = FileManager.default.temporaryDirectory.appendingPathComponent("tts_\(UUID().uuidString).mp3")
-                    try audio.write(to: out)
-                    return out
+                    audio.append(data)
+                    fetched = true
+                    break
+                } catch {
+                    lastChunkErr = error
+                    if attempt == 0 {
+                        try? await Task.sleep(nanoseconds: 500_000_000)
+                    }
                 }
-            @unknown default: break
+            }
+            if !fetched {
+                throw lastChunkErr ?? NSError(domain: "DubEngine", code: 9, userInfo: [NSLocalizedDescriptionKey: "TTS request failed."])
             }
         }
+
+        guard audio.count > 200 else {
+            throw NSError(domain: "DubEngine", code: 9, userInfo: [NSLocalizedDescriptionKey: "Empty TTS audio."])
+        }
+        let out = FileManager.default.temporaryDirectory.appendingPathComponent("tts_\(UUID().uuidString).mp3")
+        try audio.write(to: out)
+        return out
+    }
+
+    private func splitForTTS(_ text: String, maxLength: Int) -> [String] {
+        guard text.count > maxLength else { return [text] }
+        let separators = CharacterSet(charactersIn: "។៕!?.,;: \n")
+        var result: [String] = []
+        var current = ""
+        for scalar in text.unicodeScalars {
+            let ch = String(scalar)
+            current.append(ch)
+            if current.count >= maxLength && separators.contains(scalar) {
+                let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { result.append(trimmed) }
+                current = ""
+            } else if current.count >= maxLength + 40 {
+                let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { result.append(trimmed) }
+                current = ""
+            }
+        }
+        let tail = current.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tail.isEmpty { result.append(tail) }
+        return result.isEmpty ? [text] : result
     }
 
     // MARK: - 4. Render MP4 (40% Ducking ±1s + Native Khmer CATextLayer + Logo PNG)
