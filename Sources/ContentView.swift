@@ -12,8 +12,6 @@ struct ContentView: View {
     @State private var splitOption: SplitOption = .none
     @State private var burnSubtitles: Bool = false
     @State private var apiKey: String = UserDefaults.standard.string(forKey: "gemini_api_key") ?? ""
-    @State private var azureKey: String = UserDefaults.standard.string(forKey: "azure_speech_key") ?? ""
-    @AppStorage("azure_speech_region") private var azureRegion: String = "southeastasia"
     @State private var biliURL: String = ""
     @State private var subStyle = SubStyle()
     @State private var logoConfig = LogoConfig()
@@ -86,20 +84,6 @@ struct ContentView: View {
                             }
                             .font(.caption.bold()).padding(.horizontal, 10).padding(.vertical, 9)
                             .background(Color(hex: "#0284c7")).foregroundColor(.white).cornerRadius(8)
-                        }
-
-                        Text("Khmer Voice (Azure Speech)").font(.caption.bold()).foregroundColor(.gray)
-                        HStack {
-                            TextField("Region", text: $azureRegion)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                .frame(width: 120)
-                                .padding(8).background(Color(hex: "#0b1120")).cornerRadius(8)
-                            SecureField("Azure key", text: $azureKey)
-                                .padding(8).background(Color(hex: "#0b1120")).cornerRadius(8)
-                                .onChange(of: azureKey) { v in
-                                    UserDefaults.standard.set(v.trimmingCharacters(in: .whitespacesAndNewlines), forKey: "azure_speech_key")
-                                }
                         }
 
                         // 3. Translate & Split
@@ -189,7 +173,6 @@ struct ContentView: View {
             }
         }
         .onChange(of: pickerItems) { items in
-            guard !items.isEmpty else { return }
             Task {
                 for item in items {
                     if let data = try? await item.loadTransferable(type: Data.self) {
@@ -198,7 +181,6 @@ struct ContentView: View {
                         if !videoQueue.contains(out) { videoQueue.append(out) }
                     }
                 }
-                pickerItems = []
                 engine.statusText = "Added \(videoQueue.count) video(s)."
             }
         }
@@ -256,13 +238,6 @@ struct ContentView: View {
     }
 
     private func runBatch() {
-        let key = azureKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty else {
-            alertMsg = "Enter your Azure Speech key first (needed for the Khmer voice)."
-            return
-        }
-        engine.azureKey = key
-        engine.azureRegion = azureRegion
         UIApplication.shared.isIdleTimerDisabled = true // Keep Alive always on
         var runQueue = videoQueue
         let mins = splitOption.rawValue
